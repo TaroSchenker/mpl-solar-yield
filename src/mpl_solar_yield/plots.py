@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
@@ -15,7 +16,6 @@ from .model import (
     ORIENTATION_LABELS,
     ORIENTATION_ORDER,
     STANDARD_BATTERY_CAPACITIES_KWH,
-    TARIFFS,
     UK_MONTH_LABELS,
     UK_MONTHLY_GENERATION_WEIGHTS,
     UK_SOLAR_REGIONS,
@@ -26,8 +26,21 @@ from .model import (
     get_pitch_factor,
     js_round,
     resolve_region,
+    resolve_sizing_tariff,
 )
 from .style import PALETTE, add_header_and_footer, apply_institutional_axes, solar_yield_colormap
+
+CREDIT = "Contains Ofgem and DESNZ information © Crown copyright, Open Government Licence v3.0."
+
+
+def _footer(*lines: Optional[str]) -> str:
+    return "\n".join(
+        [
+            f"Source: {YIELD_SOURCE_LABEL} (solargridcheck.co.uk).",
+            *(line for line in lines if line),
+            f"{ESTIMATE_DISCLAIMER} {CREDIT}",
+        ]
+    )
 
 
 def plot_monthly_generation_curve(
@@ -38,6 +51,7 @@ def plot_monthly_generation_curve(
     pitch_deg: float = 35.0,
     battery_kwh: float = 0.0,
     ax: Optional[Axes] = None,
+    now: Optional[datetime] = None,
 ) -> Tuple[Figure, Axes]:
     """Plot estimated UK monthly solar PV generation split by self-consumption vs export."""
     est = estimate_solar_yield(
@@ -46,6 +60,7 @@ def plot_monthly_generation_curve(
         orientation=orientation,
         pitch_deg=pitch_deg,
         battery_kwh=battery_kwh,
+        now=now,
     )
     annual_kwh = int(est["estimated_annual_kwh"])
     self_frac = float(est["self_consumption_percent"]) / 100.0
@@ -57,7 +72,7 @@ def plot_monthly_generation_curve(
     owned_fig = ax is None
     if ax is None:
         fig, ax = plt.subplots(figsize=(10.5, 6.2), dpi=160)
-        fig.subplots_adjust(left=0.09, right=0.96, top=0.81, bottom=0.17)
+        fig.subplots_adjust(left=0.09, right=0.96, top=0.81, bottom=0.19)
     else:
         fig = ax.figure
 
@@ -112,10 +127,11 @@ def plot_monthly_generation_curve(
     )
 
     bat_note = f" + {battery_kwh:g} kWh battery" if battery_kwh > 0 else " (solar only)"
+    benefit = est["total_annual_benefit_gbp"]
     summary_box = (
         f"Annual generation: {annual_kwh:,} kWh  |  "
-        f"Benefit: £{int(est['total_annual_benefit_gbp']):,}/yr  |  "
-        f"CO2 offset: {int(est['estimated_co2_saved_kg']):,} kg/yr"
+        + (f"Benefit: £{benefit:,}/yr  |  " if benefit is not None else "")
+        +         f"CO2 offset: {int(est['estimated_co2_saved_kg']):,} kg/yr"
     )
     ax.text(
         0.015,
@@ -138,7 +154,7 @@ def plot_monthly_generation_curve(
                 f"{system_kwp:g} kWp array{bat_note} · {ORIENTATION_LABELS[str(est['orientation'])]}-facing · "
                 f"{pitch_deg:g}° pitch · Specific yield {est['specific_yield_kwh_per_kwp']} kWh/kWp/yr"
             ),
-            footer=f"Source: {YIELD_SOURCE_LABEL} (solargridcheck.co.uk).\n{ESTIMATE_DISCLAIMER}",
+            footer=_footer(est["tariff_basis"] or est["financials_unavailable"]),
         )
     return fig, ax
 
@@ -216,7 +232,7 @@ def plot_roof_azimuth_tilt_heatmap(
                 f"({js_round(reg.base_yield_kwh_per_kwp * system_kwp):,} kWh/yr for {system_kwp:g} kWp) · "
                 "Cell shows kWh/kWp/yr and % of optimal South 35°"
             ),
-            footer=f"Source: {YIELD_SOURCE_LABEL} (solargridcheck.co.uk).\n{ESTIMATE_DISCLAIMER}",
+            footer=_footer(),
         )
     return fig, ax
 
@@ -227,6 +243,7 @@ def plot_regional_yield_comparison(
     orientation: str = "south",
     pitch_deg: float = 35.0,
     ax: Optional[Axes] = None,
+    now: Optional[datetime] = None,
 ) -> Tuple[Figure, Axes]:
     """Plot all 12 UK regions' conservative benchmark yields and indicative domestic payback ranges."""
     rows = [
@@ -236,6 +253,7 @@ def plot_regional_yield_comparison(
             orientation=orientation,
             pitch_deg=pitch_deg,
             battery_kwh=0.0,
+            now=now,
         )
         for r in UK_SOLAR_REGIONS
     ]
@@ -247,7 +265,7 @@ def plot_regional_yield_comparison(
     owned_fig = ax is None
     if ax is None:
         fig, ax = plt.subplots(figsize=(11.6, 7.1), dpi=160)
-        fig.subplots_adjust(left=0.155, right=0.96, top=0.79, bottom=0.145)
+        fig.subplots_adjust(left=0.155, right=0.96, top=0.79, bottom=0.175)
     else:
         fig = ax.figure
 
@@ -264,8 +282,12 @@ def plot_regional_yield_comparison(
         val = int(row["specific_yield_kwh_per_kwp"])
         label = (
             f" {val} kWh/kWp  ·  {int(row['estimated_annual_kwh']):,} kWh/yr  ·  "
-            f"£{int(row['total_annual_benefit_gbp'])}/yr  ·  "
-            f"payback {row['payback_min_years']:.1f}–{row['payback_max_years']:.1f} yrs"
+            + (
+                "no money figures"
+                if row["financials_unavailable"]
+                else f"£{row['total_annual_benefit_gbp']}/yr  ·  "
+                f"payback {row['payback_min_years']:.1f}–{row['payback_max_years']:.1f} yrs"
+            )
         )
         ax.text(
             val + max_y * 0.012,
@@ -299,14 +321,16 @@ def plot_regional_yield_comparison(
     )
 
     if owned_fig:
+        basis = next((str(r["tariff_basis"]) for r in rows if r["tariff_basis"]), None)
+        notes = list(dict.fromkeys(str(r["financials_unavailable"]) for r in rows if r["financials_unavailable"]))
         add_header_and_footer(
             fig,
             title="UK Regional Solar PV Benchmark Yields & Indicative Payback (All 12 Regions)",
             subtitle=(
                 f"{system_kwp:g} kWp solar-only array · {ORIENTATION_LABELS[orientation.strip().lower()]}-facing · "
-                f"{pitch_deg:g}° pitch · 35% domestic self-consumption"
+                f"{pitch_deg:g}° pitch · {rows[0]['self_consumption_percent']}% self-consumption"
             ),
-            footer=f"Source: {YIELD_SOURCE_LABEL} (solargridcheck.co.uk).\n{ESTIMATE_DISCLAIMER}",
+            footer=_footer(basis, *notes),
         )
     return fig, ax
 
@@ -315,19 +339,28 @@ def plot_battery_soc_and_payback(
     *,
     annual_bill_gbp: float = 1400.0,
     solar_size_kwp: float = 4.0,
-    tariff_type: str = "smart_ev",
+    tariff_type: Optional[str] = None,
+    peak_rate_gbp_per_kwh: Optional[float] = None,
+    off_peak_rate_gbp_per_kwh: Optional[float] = None,
     has_solar: bool = True,
     capacities_kwh: Tuple[float, ...] = STANDARD_BATTERY_CAPACITIES_KWH,
+    now: Optional[datetime] = None,
 ) -> Tuple[Figure, Tuple[Axes, Axes]]:
-    """Plot home battery self-consumption lift and annual savings / payback across installed UK capacities."""
+    """Plot home battery self-consumption lift and annual savings / payback across installed UK capacities.
+
+    Give the home's own day and night rates in GBP per kWh. Without them the Ofgem price cap is used.
+    """
     options = estimate_battery_sizing_options(
         annual_bill_gbp=annual_bill_gbp,
         has_solar=has_solar,
         solar_size_kwp=solar_size_kwp,
         tariff_type=tariff_type,
+        peak_rate_gbp_per_kwh=peak_rate_gbp_per_kwh,
+        off_peak_rate_gbp_per_kwh=off_peak_rate_gbp_per_kwh,
         capacities_kwh=capacities_kwh,
+        now=now,
     )
-    tariff = TARIFFS[tariff_type]
+    tariff = resolve_sizing_tariff(tariff_type, peak_rate_gbp_per_kwh, off_peak_rate_gbp_per_kwh, now)
 
     fig, (ax_left, ax_right) = plt.subplots(1, 2, figsize=(12.6, 6.5), dpi=160)
     fig.subplots_adjust(left=0.07, right=0.96, top=0.79, bottom=0.23, wspace=0.24)
@@ -353,7 +386,7 @@ def plot_battery_soc_and_payback(
     right_labels = [str(o["short_label"]) for o in options]
     savings = [int(o["annual_savings_gbp"]) for o in options]
     rx = list(range(len(right_labels)))
-    max_sav = max(savings) if savings else 100
+    max_sav = max(savings, default=0) or 100
 
     bars = ax_right.bar(rx, savings, width=0.54, color=PALETTE["blue"], edgecolor=PALETTE["black"], linewidth=0.5)
     # Highlight lowest payback option with GOV.UK Green
@@ -391,11 +424,13 @@ def plot_battery_soc_and_payback(
         subtitle=(
             f"£{int(round(annual_bill_gbp)):,}/yr electricity bill · "
             f"{f'{solar_size_kwp:g} kWp solar PV' if has_solar else 'no solar PV'} · "
-            f"{tariff.label} · Single installed unit (≤15 kWh, 90% RTE, 330 cycles/yr)"
+            f"{tariff.label} · One installed unit"
         ),
         footer=(
-            "Prices checked 23 Sep 2026 (0% VAT to Mar 2027); installed UK units only. "
-            "Indicative estimate only — does not model summer surplus curtailment. (solargridcheck.co.uk)"
+            "Battery prices: SolarGridCheck's own ranges, checked 23 Sep 2026 (0% VAT to Mar 2027), not quotes. "
+            "90% round-trip efficiency, 330 cycles/yr. Export 13p/kWh, Ofgem's average SEG payment. (solargridcheck.co.uk)\n"
+            + (f"{tariff.note} " if tariff.note else "")
+            + f"{ESTIMATE_DISCLAIMER} Does not model summer surplus curtailment.\n{CREDIT}"
         ),
     )
     return fig, (ax_left, ax_right)

@@ -43,7 +43,7 @@ def main() -> int:
         ),
         (
             "battery_soc_and_payback.png",
-            plot_battery_soc_and_payback(annual_bill_gbp=1400.0, solar_size_kwp=4.0, tariff_type="smart_ev")[0],
+            plot_battery_soc_and_payback(annual_bill_gbp=1400.0, solar_size_kwp=4.0, peak_rate_gbp_per_kwh=0.30, off_peak_rate_gbp_per_kwh=0.08)[0],
         ),
     ]
 

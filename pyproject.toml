@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mpl-solar-yield"
-version = "1.0.0"
+version = "1.1.0"
 description = "Matplotlib visualisations for UK solar PV regional benchmark yields, roof azimuth/tilt heatmaps, monthly self-consumption vs export curves, and home battery sizing economics."
 readme = "README.md"
 license = "MIT"

@@ -9,7 +9,18 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import datetime
+from numbers import Real
 from typing import Dict, List, Optional, Tuple
+
+from .tariffs import (
+    NI_FINANCIALS_UNAVAILABLE,
+    SEG_AVERAGE_EXPORT_RATE,
+    SEG_EXPORT_LABEL,
+    TARIFF_PERIOD_UNAVAILABLE,
+    import_cap_at,
+    import_tariff_label,
+)
 
 YIELD_SOURCE_LABEL: str = (
     "SolarGridCheck conservative UK regional benchmark yields "
@@ -17,22 +28,17 @@ YIELD_SOURCE_LABEL: str = (
 )
 
 ESTIMATE_DISCLAIMER: str = (
-    "Indicative estimate only, not a formal quote, live grid capacity check, or financial advice. "
-    "Ofgem Oct–Dec 2026 cap 26.32p/kWh (0% VAT) · SEG 12p/kWh · DESNZ 2026 0.131 kgCO2e/kWh."
+    "Indicative estimate only, not a formal quote, live grid capacity check, or financial advice."
 )
 
 DATA_AS_OF: Dict[str, str] = {
-    "importTariff": "Ofgem price cap Oct-Dec 2026: 26.32p/kWh, 0% VAT (valid to 31 Dec 2026)",
-    "smartTariff": "Smart EV tariff 28p day / 8p night: June 2026",
-    "segExport": "SEG export 12p/kWh typical: March 2026",
+    "segExport": SEG_EXPORT_LABEL,
     "batteryPricesChecked": "23 September 2026",
     "carbonFactor": "DESNZ GHG conversion factors 2026 (published June 2026)",
     "regionalYields": "SolarGridCheck regional benchmark yields, compared with PVGIS 5.3 on 11 December 2026",
 }
 
 CO2_KG_PER_KWH: float = 0.131
-DOMESTIC_IMPORT_RATE: float = 0.2632
-DOMESTIC_EXPORT_RATE: float = 0.12
 DOMESTIC_SELF_USE_SHARE: float = 0.35
 DOMESTIC_COST_PER_KWP_LOW: int = 1250
 DOMESTIC_COST_PER_KWP_HIGH: int = 1650
@@ -121,20 +127,15 @@ for _r in UK_SOLAR_REGIONS:
     REGION_LOOKUP[_r.slug.replace("-", "_")] = _r
 
 
+TARIFF_KEYS: Tuple[str, ...] = ("smart_ev", "standard_variable", "fixed", "no_direct_debit")
+
+
 @dataclass(frozen=True)
 class TariffProfile:
-    key: str
     label: str
     peak: float
     off_peak: Optional[float]
-
-
-TARIFFS: Dict[str, TariffProfile] = {
-    "smart_ev": TariffProfile("smart_ev", "Smart EV tariff (28p day / 8p night)", 0.28, 0.08),
-    "standard_variable": TariffProfile("standard_variable", "Standard variable (26.32p Ofgem Oct–Dec 2026 cap)", 0.2632, None),
-    "fixed": TariffProfile("fixed", "Fixed deal (24p flat)", 0.24, None),
-    "no_direct_debit": TariffProfile("no_direct_debit", "No direct debit (27.6p flat)", 0.276, None),
-}
+    note: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -204,6 +205,12 @@ def find_nearest_battery(battery_kwh: float) -> InstalledBattery:
     return min(INSTALLED_BATTERIES, key=lambda b: abs(b.usable_kwh - battery_kwh))
 
 
+def _number(name: str, value: object, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real) or not low <= value <= high:
+        raise ValueError(f"{name} must be between {low:g} and {high:g}.")
+    return float(value)
+
+
 def estimate_solar_yield(
     region: str = "south-west",
     *,
@@ -211,13 +218,17 @@ def estimate_solar_yield(
     orientation: str = "south",
     pitch_deg: float = 35.0,
     battery_kwh: float = 0.0,
+    now: Optional[datetime] = None,
 ) -> Dict[str, object]:
-    """Compute annual UK solar PV yield, bill savings, SEG export, CO2, and payback."""
-    if system_kwp < 0.5 or system_kwp > 1000.0:
-        raise ValueError("system_kwp must be between 0.5 and 1000.")
-    if pitch_deg < 0.0 or pitch_deg > 90.0:
-        raise ValueError("pitch_deg must be between 0 and 90.")
-    if battery_kwh < 0.0 or (0.0 < battery_kwh < 1.0) or battery_kwh > 100.0:
+    """Compute annual UK solar PV yield, bill savings, SEG export, CO2, and payback.
+
+    Domestic savings use the Ofgem price cap for `now` (default: today). Money fields are None, and
+    `financials_unavailable` gives the reason, for Northern Ireland and when no cap rate is bundled.
+    """
+    system_kwp = math.floor(_number("system_kwp", system_kwp, 0.5, 1000) * 100 + 0.5) / 100
+    pitch_deg = _number("pitch_deg", pitch_deg, 0, 90)
+    battery_kwh = _number("battery_kwh", battery_kwh, 0, 100)
+    if 0.0 < battery_kwh < 1.0:
         raise ValueError("battery_kwh must be 0 or between 1 and 100.")
 
     reg = resolve_region(region)
@@ -228,8 +239,20 @@ def estimate_solar_yield(
 
     is_comm = system_kwp >= COMMERCIAL_THRESHOLD_KWP
     self_share = COMMERCIAL_SELF_USE_SHARE if is_comm else DOMESTIC_SELF_USE_SHARE
-    imp_rate = COMMERCIAL_IMPORT_RATE if is_comm else DOMESTIC_IMPORT_RATE
-    exp_rate = COMMERCIAL_EXPORT_RATE if is_comm else DOMESTIC_EXPORT_RATE
+    cap = import_cap_at(now)
+    unavailable: Optional[str] = None
+    tariff_basis: Optional[str] = None
+    imp_rate = exp_rate = 0.0
+    if reg.slug == "northern-ireland":
+        unavailable = NI_FINANCIALS_UNAVAILABLE["message"]
+    elif is_comm:
+        imp_rate, exp_rate = COMMERCIAL_IMPORT_RATE, COMMERCIAL_EXPORT_RATE
+        tariff_basis = "Commercial import 25p/kWh and export 5p/kWh: SolarGridCheck's own assumptions"
+    elif cap is None:
+        unavailable = TARIFF_PERIOD_UNAVAILABLE["message"]
+    else:
+        imp_rate, exp_rate = cap.gbp_per_kwh, SEG_AVERAGE_EXPORT_RATE
+        tariff_basis = f"{import_tariff_label(cap)}; SEG export 13p/kWh (Ofgem average payment)"
     cost_lo = js_round(system_kwp * (COMMERCIAL_COST_PER_KWP_LOW if is_comm else DOMESTIC_COST_PER_KWP_LOW))
     cost_hi = js_round(system_kwp * (COMMERCIAL_COST_PER_KWP_HIGH if is_comm else DOMESTIC_COST_PER_KWP_HIGH))
 
@@ -275,13 +298,54 @@ def estimate_solar_yield(
         "self_consumption_percent": self_pct,
         "self_consumed_kwh": js_round(self_kwh),
         "exported_kwh": js_round(exp_kwh),
-        "annual_bill_savings_gbp": bill_gbp,
-        "annual_seg_export_gbp": seg_gbp,
-        "total_annual_benefit_gbp": total_gbp,
+        "annual_bill_savings_gbp": None if unavailable else bill_gbp,
+        "annual_seg_export_gbp": None if unavailable else seg_gbp,
+        "total_annual_benefit_gbp": None if unavailable else total_gbp,
         "estimated_co2_saved_kg": co2_kg,
-        "payback_min_years": pb_min,
-        "payback_max_years": pb_max,
+        "payback_min_years": None if unavailable else pb_min,
+        "payback_max_years": None if unavailable else pb_max,
+        "tariff_basis": tariff_basis,
+        "financials_unavailable": unavailable,
     }
+
+
+def resolve_sizing_tariff(
+    tariff_type: Optional[str] = None,
+    peak_rate_gbp_per_kwh: Optional[float] = None,
+    off_peak_rate_gbp_per_kwh: Optional[float] = None,
+    now: Optional[datetime] = None,
+) -> TariffProfile:
+    """The caller's own rates, or the Ofgem price cap for the date as a flat rate."""
+    if tariff_type is not None and tariff_type not in TARIFF_KEYS:
+        raise ValueError(f"Unknown tariff_type '{tariff_type}'. Expected one of {TARIFF_KEYS}.")
+    peak, off_peak = peak_rate_gbp_per_kwh, off_peak_rate_gbp_per_kwh
+    if peak is not None and (isinstance(peak, bool) or not 0.01 <= peak <= 1.0):
+        raise ValueError("peak_rate_gbp_per_kwh must be between 0.01 and 1 (GBP per kWh: 30p is 0.3).")
+    if off_peak is not None:
+        if peak is None:
+            raise ValueError("off_peak_rate_gbp_per_kwh needs peak_rate_gbp_per_kwh.")
+        if isinstance(off_peak, bool) or not 0.0 <= off_peak < peak:
+            raise ValueError("off_peak_rate_gbp_per_kwh must be 0 or more and lower than peak_rate_gbp_per_kwh.")
+    if peak is not None:
+        label = f"{peak * 100:g}p day / {off_peak * 100:g}p night" if off_peak is not None else f"{peak * 100:g}p flat"
+        return TariffProfile(f"Own rates: {label}", peak, off_peak)
+
+    cap = import_cap_at(now)
+    if cap is None:
+        raise ValueError(f"{TARIFF_PERIOD_UNAVAILABLE['message']} Give peak_rate_gbp_per_kwh to use your own rate.")
+    credit = tariff_type == "no_direct_debit"
+    rate = cap.standard_credit_gbp_per_kwh if credit else cap.gbp_per_kwh
+    note = None
+    if tariff_type == "fixed":
+        note = "No rate was given for the fixed deal, so the Ofgem price cap is used."
+    elif tariff_type in (None, "smart_ev"):
+        note = "No off-peak rate was given, so night charging is counted as saving nothing."
+    return TariffProfile(
+        f"{rate * 100:.2f}p flat (Ofgem price cap {cap.label}, {'standard credit' if credit else 'Direct Debit'})",
+        rate,
+        None,
+        note,
+    )
 
 
 def estimate_battery_sizing_options(
@@ -289,15 +353,19 @@ def estimate_battery_sizing_options(
     annual_bill_gbp: float = 1400.0,
     has_solar: bool = True,
     solar_size_kwp: float = 4.0,
-    tariff_type: str = "smart_ev",
+    tariff_type: Optional[str] = None,
+    peak_rate_gbp_per_kwh: Optional[float] = None,
+    off_peak_rate_gbp_per_kwh: Optional[float] = None,
     capacities_kwh: Tuple[float, ...] = STANDARD_BATTERY_CAPACITIES_KWH,
+    now: Optional[datetime] = None,
 ) -> List[Dict[str, object]]:
-    """Mirror SolarGridCheck's ``estimate_home_battery_sizing`` across standard capacities (<=15 kWh)."""
-    if annual_bill_gbp < 100 or annual_bill_gbp > 25000:
-        raise ValueError("annual_bill_gbp must be between 100 and 25000.")
-    if tariff_type not in TARIFFS:
-        raise ValueError(f"Unknown tariff_type '{tariff_type}'. Expected one of {tuple(TARIFFS.keys())}.")
-    tariff = TARIFFS[tariff_type]
+    """Mirror SolarGridCheck's ``estimate_home_battery_sizing`` across standard capacities (<=15 kWh).
+
+    Give the home's own rates in GBP per kWh. Without them the Ofgem price cap is used as a flat rate.
+    """
+    annual_bill_gbp = _number("annual_bill_gbp", annual_bill_gbp, 100, 25000)
+    solar_size_kwp = _number("solar_size_kwp", solar_size_kwp, 0, 50)
+    tariff = resolve_sizing_tariff(tariff_type, peak_rate_gbp_per_kwh, off_peak_rate_gbp_per_kwh, now)
 
     results: List[Dict[str, object]] = []
     for cap in capacities_kwh:
@@ -316,7 +384,7 @@ def estimate_battery_sizing_options(
             exportable = annual_gen - base_self
             solar_charged = min(charge_cap, exportable)
             delivered_solar = solar_charged * ROUND_TRIP_EFFICIENCY
-            solar_capture_val = max(0.0, delivered_solar * tariff.peak - solar_charged * DOMESTIC_EXPORT_RATE)
+            solar_capture_val = max(0.0, delivered_solar * tariff.peak - solar_charged * SEG_AVERAGE_EXPORT_RATE)
 
         spare = max(0.0, charge_cap - solar_charged)
         arb_val = (
